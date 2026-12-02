@@ -127,6 +127,10 @@ def _restore_rows(con,table,rows,skip_columns=()):
 
 def restore_export(zip_path:Path, home:Path):
     ensure_layout(home)
+    pre_restore=None
+    if any((home/"db").glob("*")):  # restoring over existing data: keep a way back
+        from .update import backup_state
+        pre_restore=backup_state(home)["path"]
     with tempfile.TemporaryDirectory(prefix="lokivelli-restore-") as td:
         root=Path(td); _verify_extract(zip_path,root)
         data={n:_load_optional(root,n) for n in ("owned_repositories","favorites","forks","trending","runtime","events","trending_sources","manual_versions","favorite_state","fork_state","readme_audits","notes","star_snapshots")}
@@ -166,4 +170,4 @@ def restore_export(zip_path:Path, home:Path):
         # Reconstruct current manuals from restored structured evidence while preserving exported manuals as frozen predecessors.
         generate_all(home)
     receipt=write_receipt("backup.restore",inputs={"zip":str(zip_path)},result={"home":str(home)},home=home)
-    return {"status":"OK","home":str(home),"receipt":receipt}
+    return {"status":"OK","home":str(home),"receipt":receipt,"pre_restore_backup":pre_restore}

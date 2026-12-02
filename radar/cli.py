@@ -18,8 +18,13 @@ from .preservation import preserve, preserve_planned, preservation_status, set_p
 def out(x): print(json.dumps(x,indent=2,default=str))
 def main():
     p=argparse.ArgumentParser(prog="lokivelli-radar"); p.add_argument("--home",type=Path,default=APP_HOME)
+    # --home may also come after the subcommand (README: "restore x.zip --home ~/clean-radar").
+    common=argparse.ArgumentParser(add_help=False); common.add_argument("--home",type=Path,default=argparse.SUPPRESS)
     s=p.add_subparsers(dest="cmd",required=True)
+    _add=s.add_parser
+    s.add_parser=lambda *a,**k: _add(*a,parents=[common,*k.pop("parents",[])],**k)
     sp=s.add_parser("serve"); sp.add_argument("--bind"); sp.add_argument("--port",type=int)
+    sp.add_argument("--allow-non-loopback",action="store_true",help="listen beyond this phone with no sign-in (receipted)")
     rf=s.add_parser("refresh"); rf.add_argument("--priority-only",action="store_true")
     s.add_parser("github")
     tr=s.add_parser("trending"); tr.add_argument("--period",choices=["daily","weekly","monthly"],default="daily"); tr.add_argument("--language")
@@ -40,7 +45,7 @@ def main():
     ps=s.add_parser("preserve-status"); ps.add_argument("full_name")
     s.add_parser("preserve-sweep")
     a=p.parse_args(); ensure_layout(a.home)
-    if a.cmd=="serve": return serve(a.home,a.bind,a.port)
+    if a.cmd=="serve": return serve(a.home,a.bind,a.port,allow_non_loopback=a.allow_non_loopback)
     if a.cmd=="refresh": return out(run_once(a.home,not a.priority_only))
     if a.cmd=="github": return out(pull_inventory(a.home))
     if a.cmd=="trending": return out(acquire(a.period,a.language,a.home))
@@ -68,7 +73,7 @@ def main():
         if a.action=="apply": return out(upgrade(a.source_dir,a.home))
         if a.action=="rollback":
             if not a.backup_path: p.error("update rollback requires --backup-path")
-            return out(rollback(a.backup_path,a.home))
+            return out(rollback(a.backup_path,a.home,allow_outside_backups=True))
     if a.cmd=="workaround":
         d=json.loads(a.record.read_text())
         return out(record_workaround(d["original_target"],d["original_blocker"],d["failed_gate"],d.get("attempt_history",[]),d.get("workaround_chain",[]),d.get("bypass_point"),d.get("behavioral_differences",[]),d.get("remaining_limitations",[]),d.get("rollback_path"),d.get("verification_result"),a.home))

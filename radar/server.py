@@ -1,5 +1,5 @@
 from __future__ import annotations
-import json, mimetypes, os, traceback
+import ipaddress, json, mimetypes, os, traceback
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
@@ -228,12 +228,35 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         return self.wfile.write(data)
 
+    LOOPBACK_NAMES={"127.0.0.1","localhost","[::1]","::1"}
+
+    def _guard(self, method):
+        """Only this phone's own browser, on this page, may drive the API.
+        - Host must be a loopback name (stops DNS-rebinding pages) unless the operator
+          started serve with the explicit non-loopback override.
+        - POST must be JSON (forces a CORS preflight, which this server never grants)
+          and any Origin must be this same server (stops other websites)."""
+        host=(self.headers.get("Host") or "").strip().lower()
+        hostname=host.rsplit(":",1)[0] if not host.startswith("[") else host.split("]")[0]+"]"
+        if not getattr(self.server,"allow_non_loopback",False) and hostname not in self.LOOPBACK_NAMES:
+            return "Host is not this phone (loopback); refused"
+        origin=self.headers.get("Origin")
+        if origin is not None and origin.lower() not in {f"http://{host}"}:
+            return "cross-site request refused"
+        if method=="POST":
+            ctype=(self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype!="application/json":
+                return "POST must be application/json"
+        return None
+
     def body(self):
         n=int(self.headers.get("Content-Length","0") or 0)
         raw=self.rfile.read(n) if n else b"{}"
         return json.loads(raw or b"{}")
 
     def do_GET(self):
+        refused=self._guard("GET")
+        if refused: return self.send_json({"status":"HOLD","error":refused},403)
         u=urlparse(self.path)
         q=parse_qs(u.query)
         home=self.server.home
@@ -324,6 +347,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"status":"HOLD","error":str(e)},500)
 
     def do_POST(self):
+        refused=self._guard("POST")
+        if refused: return self.send_json({"status":"HOLD","error":refused},403)
         u=urlparse(self.path)
         home=self.server.home
         try:
@@ -435,12 +460,31 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             return self.send_json({"status":"HOLD","error":str(e),"trace":traceback.format_exc(limit=3)},500)
 
-def serve(home:Path=APP_HOME,bind=None,port=None):
+def is_loopback(bind:str)->bool:
+    if bind=="localhost": return True
+    try: return ipaddress.ip_address(bind.strip("[]")).is_loopback
+    except ValueError: return False
+
+def serve(home:Path=APP_HOME,bind=None,port=None,allow_non_loopback=False):
+    """The API has no sign-in and can update, roll back and star repos, so it listens
+    on this phone only. A non-loopback address needs --allow-non-loopback, and that
+    choice is written to a receipt."""
     cfg=load_config(home)
     bind=bind or cfg.get("bind","127.0.0.1")
     port=int(port or cfg.get("port",8765))
+    if not is_loopback(bind):
+        if not allow_non_loopback:
+            write_receipt("runtime.health",status="HOLD",errors=[f"refused non-loopback bind {bind}"],
+                          result={"service":"local-http","bind":bind,"port":port,"state":"REFUSED"},home=home)
+            raise SystemExit(f"REFUSED: {bind} is not loopback. This server has no sign-in; anyone who can reach "
+                             f"{bind}:{port} could update, roll back or star repos. Use 127.0.0.1, or pass "
+                             f"--allow-non-loopback if you accept that risk (it is receipted).")
+        write_receipt("security.override",status="WARN",
+                      result={"override":"allow-non-loopback","bind":bind,"port":port},
+                      warnings=["HTTP API exposed beyond loopback with no sign-in"],home=home)
     httpd=ThreadingHTTPServer((bind,port),Handler)
     httpd.home=home
+    httpd.allow_non_loopback=bool(allow_non_loopback)
     write_receipt(
         "runtime.health",
         result={"service":"local-http","bind":bind,"port":port,"state":"STARTING"},

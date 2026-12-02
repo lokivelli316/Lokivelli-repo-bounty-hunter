@@ -72,6 +72,8 @@ stop_fallback_pid "$APP_HOME/var/http-install-fallback.pid"
 stop_fallback_pid "$APP_HOME/var/scheduler-install-fallback.pid"
 stop_fallback_pid "$APP_HOME/var/http-start-fallback.pid"
 stop_fallback_pid "$APP_HOME/var/scheduler-start-fallback.pid"
+stop_fallback_pid "$APP_HOME/var/http-update-fallback.pid"
+stop_fallback_pid "$APP_HOME/var/scheduler-update-fallback.pid"
 
 sv restart "$HTTP_SERVICE" >/dev/null 2>&1 || true
 sv restart "$SCHED_SERVICE" >/dev/null 2>&1 || true

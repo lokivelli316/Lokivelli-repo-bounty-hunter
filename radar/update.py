@@ -65,8 +65,8 @@ def _start_fallback_processes(home:Path):
         sched_log=(logs/'scheduler-update-fallback.log').open('ab',buffering=0)
         hp=subprocess.Popen([str(exe),'--home',str(home),'serve'],stdout=http_log,stderr=subprocess.STDOUT,start_new_session=True)
         sp=subprocess.Popen([str(exe),'--home',str(home),'scheduler'],stdout=sched_log,stderr=subprocess.STDOUT,start_new_session=True)
-        (home/'var'/'http-fallback.pid').write_text(str(hp.pid))
-        (home/'var'/'scheduler-fallback.pid').write_text(str(sp.pid))
+        (home/'var'/'http-update-fallback.pid').write_text(str(hp.pid))
+        (home/'var'/'scheduler-update-fallback.pid').write_text(str(sp.pid))
         time.sleep(2)
         ok=_http_live()
         return {'status':'OK' if ok else 'HOLD','mode':'nohup-equivalent-local-process','http_pid':hp.pid,'scheduler_pid':sp.pid,'health':'LIVE' if ok else 'HOLD'}
@@ -82,15 +82,60 @@ def restart_service(home:Path=APP_HOME):
     fallback=_start_fallback_processes(home)
     return {'status':fallback['status'],'mode':'workaround','direct_errors':[x for x in (err,err2) if x],'fallback':fallback,'error':fallback.get('error','') if fallback['status']!='OK' else ''}
 
-def rollback(backup_path:Path,home:Path=APP_HOME):
-    if not backup_path.exists(): return {'status':'HOLD','error':'backup path missing'}
-    for rel in ('db','config','manuals','evidence/receipts'):
-        src=backup_path/rel; dst=home/rel
-        if src.exists():
+ROLLBACK_PARTS=('db','config','manuals')  # replaced as whole folders
+def rollback(backup_path:Path,home:Path=APP_HOME,*,allow_outside_backups:bool=False):
+    """Put a backup back without ever leaving the app with less than it started with.
+    1. Refuse anything that is not a backup folder (must hold db/); the web API may
+       only name folders under <home>/backups.
+    2. Snapshot the current state first (a normal, receipted backup).
+    3. Copy each part into a staging folder; only when every copy succeeded are the
+       live folders swapped out. Any failure puts the originals back untouched.
+    Receipts are append-only: the backup's receipts are added, newer ones are kept."""
+    backup_path=Path(backup_path).expanduser()
+    try: backup_path=backup_path.resolve(strict=True)
+    except (FileNotFoundError,OSError): return {'status':'HOLD','error':'backup path missing'}
+    if not backup_path.is_dir() or not (backup_path/'db').is_dir():
+        return {'status':'HOLD','error':'not a backup folder (no db/ inside); nothing was changed'}
+    backups_root=(home/'backups').resolve()
+    if not allow_outside_backups and backups_root not in backup_path.parents:
+        return {'status':'HOLD','error':f'backup must be inside {backups_root}; nothing was changed'}
+    pre=backup_state(home)
+    staged={}; swapped=[]
+    try:
+        for rel in ROLLBACK_PARTS:
+            src=backup_path/rel
+            if not src.exists(): continue
+            tmp=home/f'{rel}.rollback-new'
+            if tmp.exists(): shutil.rmtree(tmp)
+            shutil.copytree(src,tmp); staged[rel]=tmp
+        for rel,tmp in staged.items():
+            dst=home/rel; old=home/f'{rel}.rollback-old'
+            if old.exists(): shutil.rmtree(old)
+            had=dst.exists()
+            if had: dst.rename(old)
+            tmp.rename(dst); swapped.append((rel,had))
+    except Exception as e:
+        for rel,had in reversed(swapped):
+            dst=home/rel; old=home/f'{rel}.rollback-old'
             if dst.exists(): shutil.rmtree(dst)
-            shutil.copytree(src,dst)
-    r=write_receipt('app.rollback',inputs={'backup':str(backup_path)},result={'restored':True},home=home)
-    return {'status':'OK','receipt':r}
+            if had: old.rename(dst)
+        for tmp in staged.values():
+            if tmp.exists(): shutil.rmtree(tmp)
+        r=write_receipt('app.rollback',status='HOLD',inputs={'backup':str(backup_path)},errors=[str(e)],
+                        result={'restored':False,'originals':'left in place','pre_rollback_backup':pre['path']},home=home)
+        return {'status':'HOLD','error':str(e),'pre_rollback_backup':pre['path'],'receipt':r}
+    for rel,had in swapped:
+        old=home/f'{rel}.rollback-old'
+        if old.exists(): shutil.rmtree(old)
+    src_receipts=backup_path/'evidence'/'receipts'
+    if src_receipts.is_dir():
+        dst_receipts=home/'evidence'/'receipts'; dst_receipts.mkdir(parents=True,exist_ok=True)
+        for f in src_receipts.iterdir():
+            if f.is_file() and not (dst_receipts/f.name).exists(): shutil.copy2(f,dst_receipts/f.name)
+    r=write_receipt('app.rollback',inputs={'backup':str(backup_path)},
+                    result={'restored':[rel for rel,_ in swapped],'pre_rollback_backup':pre['path']},
+                    previous_state_ref=pre['path'],new_state_ref=str(backup_path),home=home)
+    return {'status':'OK','pre_rollback_backup':pre['path'],'receipt':r}
 
 def upgrade(source_dir:Path,home:Path=APP_HOME):
     before=check_update(source_dir)
